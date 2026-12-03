@@ -62,7 +62,7 @@ dsh-agent/
 │   ├── llm.py              模型调用层：OpenAI 与 Anthropic 双协议，自动探测
 │   ├── http.py             零依赖 HTTP 客户端（gzip/编码/体积限制/代理）
 │   ├── config.py           .env 与配置加载、搜索后端链路决策
-│   ├── console.py          终端着色与输出
+│   ├── console.py          终端渲染层：卡片、Markdown（标题/列表/代码/表格）、宽度对齐
 │   └── tools/
 │       ├── __init__.py     工具注册表（JSON Schema）+ 统一执行入口
 │       ├── web_search.py   4+1 个搜索后端 + 自动回落
@@ -238,3 +238,37 @@ python run.py --models
 git ls-files | grep -c "^.env$"        # 应为 0
 git grep -nE "sk-[a-zA-Z0-9]{20,}"     # 应无输出
 ```
+
+## 10. 界面：终端里也能看
+
+模型返回的是 Markdown，直接 `print` 出来满屏 `**` 和 `###`。`dsh/console.py` 做了一层轻量渲染：
+
+| 马克元素 | 渲染成 |
+|---|---|
+| `## 标题` | 青色加粗 + `▍` 前缀 |
+| `- 列表` / `1. 列表` | `•` / `1.` 悬挂缩进，折行后自动对齐 |
+| ``` 代码块 ``` | 左侧 `┊` 竖线 + 压暗，和正文区分 |
+| `\| 表格 \|` | 真正的对齐表格（列宽自适应、按显示宽度算中文占 2 列） |
+| `[标题](url)` | `标题 — url`，链接压暗 |
+| `> 引用` | `┃` 竖线 + 暗色 |
+
+整段回答外面套一条左侧竖线，形成卡片；下方一行小字给统计：
+
+```
+  · 3.5s  ·  ▸ 2 次工具调用  ·  2872 tokens (in 2503 / out 369)
+```
+
+**换图标**：默认用 `▸ ✓ • ▍` 这类等宽字体一定有的符号，老控制台也不会出方块。
+想要更花哨的图形图标（Windows Terminal 下效果最好）：
+
+```bash
+set DSH_EMOJI=1        # Windows cmd
+export DSH_EMOJI=1     # bash
+```
+
+**关掉颜色**（日志重定向时本该自动关）：`set DSH_NO_COLOR=1`。
+反过来，管道里也想保留颜色方便截图：`set DSH_FORCE_COLOR=1`。
+
+宽度算法在 `console.py` 的 `_wrap()` 里：先按 `unicodedata.east_asian_width`
+把汉字算 2 列、再贪心折行，拉丁词优先在空格断。这是纯手写实现——标准库里没有
+`textwrap` 的中文版本，`curses` 在 Windows 上又不可用。

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 
 from . import console as ui
 from . import http
@@ -55,33 +56,37 @@ def _event_printer(kind: str, payload) -> None:
     elif kind == "tool_call":
         name = payload.get("name", "")
         args = json.dumps(payload.get("arguments") or {}, ensure_ascii=False)
-        ui.tool_call(name, args)
+        _STATS["tools"] += 1
+        ui.tool_call(name, args, index=_STATS["tools"])
     elif kind == "tool_result":
         text = str(payload)
         lines = [ln for ln in text.splitlines() if ln.strip()]
         first = lines[0] if lines else "(空)"
-        ui.tool_result(f"{first[:120]}" + (f"  … {len(lines)} 行" if len(lines) > 1 else ""))
+        ui.tool_result(f"{first[:110]}" + (f"  … {len(lines)} 行" if len(lines) > 1 else ""))
     elif kind == "text":
         # 中间回合的旁白（模型在调工具前说的话）
-        print(ui.dim(f"  {str(payload)[:300]}"))
+        print(ui.dim(f"    {str(payload)[:300]}"))
     elif kind == "error":
         ui.error(str(payload))
     elif kind == "notice":
         ui.warn(str(payload))
 
 
+def _ask(agent: Agent, question: str) -> None:
+    """跑一轮问答，并输出卡片 + 底部统计。"""
+    _STATS["tools"] = 0
+    t0 = time.time()
+    answer = agent.ask(question)
+    ui.assistant(answer)
+    ui.footer(elapsed=time.time() - t0, tools=_STATS["tools"], usage=agent.last_usage)
+
+
+_STATS = {"tools": 0}
+
+
 def _print_answer(text: str, usage: dict) -> None:
     ui.assistant(text)
-    if usage:
-        bits = []
-        if usage.get("prompt_tokens") or usage.get("input_tokens"):
-            bits.append(f"in {usage.get('prompt_tokens') or usage.get('input_tokens')}")
-        if usage.get("completion_tokens") or usage.get("output_tokens"):
-            bits.append(f"out {usage.get('completion_tokens') or usage.get('output_tokens')}")
-        if usage.get("total_tokens"):
-            bits.append(f"total {usage['total_tokens']}")
-        if bits:
-            ui.info("tokens: " + " / ".join(bits))
+    ui.footer(usage=usage)
 
 
 # ------------------------------------------------------------------ 三种模式
@@ -338,8 +343,7 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
     agent = Agent(cfg, on_event=_event_printer)
 
     if once:
-        answer = agent.ask(once)
-        _print_answer(answer, agent.last_usage)
+        _ask(agent, once)
         return 0
 
     ui.banner(cfg.model, cfg.api_base, cfg.backend)
@@ -404,8 +408,7 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
             ui.warn("未知命令，输入 /help 查看")
             continue
 
-        answer = agent.ask(line)
-        _print_answer(answer, agent.last_usage)
+        _ask(agent, line)
 
 
 def main(argv: list[str] | None = None) -> int:
