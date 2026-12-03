@@ -19,6 +19,7 @@ SYSTEM_PROMPT = """你是 dsh，一个运行在终端里的极简 Agent。你能
 工作方式：
 - 涉及最新信息、具体数据、官方文档、你不确定的事实时，先调用 web_search；摘要不够就挑最相关的链接用 web_fetch 读正文。
 - 一次搜索不行就换关键词再搜（可加 site: / after: 限制），不要空手编答案。
+- 同一个 URL 抓取失败一次就不要再试同一篇，换来源；连续两次失败就换思路。
 - 工具报错时如实说明，并尝试换一个后端或换一个思路。
 
 回答要求：
@@ -81,6 +82,7 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         self._trim()
 
+        seen_calls: set[str] = set()
         for step in range(1, max(1, self.cfg.max_steps) + 1):
             self.on_event("thinking", {"step": step})
             try:
@@ -113,7 +115,16 @@ class Agent:
 
                 for call in result.tool_calls:
                     self.on_event("tool_call", {"name": call.name, "arguments": call.arguments})
-                    output = execute(call.name, call.arguments, self.cfg)
+                    signature = f"{call.name}:{json.dumps(call.arguments or {}, ensure_ascii=False, sort_keys=True)}"
+                    if signature in seen_calls:
+                        # 同一调用重复执行只会白烧一步，直接点破，逼模型换策略
+                        output = (
+                            f"重复调用被跳过：{call.name} 用完全相同的参数刚刚已经执行过，结果不变。"
+                            "请换关键词、换来源，或者直接基于已有信息作答。"
+                        )
+                    else:
+                        seen_calls.add(signature)
+                        output = execute(call.name, call.arguments, self.cfg)
                     self.on_event("tool_result", output)
                     self.messages.append(
                         {
@@ -130,8 +141,25 @@ class Agent:
             return answer
 
         tip = f"已达到最大工具调用步数（{self.cfg.max_steps} 步），先在这里停下。可以把问题拆小一点再问。"
-        self.on_event("text", tip)
-        return tip
+        # 步数用完时不要空手而回：让模型用已经拿到的资料收个尾
+        self.messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "（系统提示：工具调用次数已达上限，请不要再调用任何工具。"
+                    "基于上面已经获得的信息直接回答；查不到的部分明确说“没查到”，不要编造。）"
+                ),
+            }
+        )
+        try:
+            final = self.llm.chat(self.messages, None)
+            answer = final.text.strip() or tip
+            self.last_usage = final.usage or self.last_usage
+        except LLMError as exc:
+            answer = f"{tip}\n收尾时模型调用失败：{exc}"
+        self.messages.append({"role": "assistant", "content": answer})
+        self.on_event("text", answer)
+        return answer
 
     # ---------------- 便捷入口 ----------------
     def ask_once(self, question: str) -> str:
