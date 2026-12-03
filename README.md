@@ -52,6 +52,7 @@ dsh > 重点有四个：新的交互式解释器（多行编辑、彩色提示�
 ```
 dsh-agent/
 ├── 启动.cmd                双击就能用（菜单式，不用记命令）
+├── 上传到GitHub.cmd        双击把代码推到 GitHub（自动处理 README 冲突）
 ├── switch_provider.py      切换模型供应商（自动改写 .env 并验证）
 ├── 诊断报告.txt             --report 生成的排查证据（可直接发老师）
 ├── run.py                  启动入口（python run.py）
@@ -205,3 +206,35 @@ python run.py --models
 - **工具结果容错**：工具抛异常时把错误文本回灌给模型，而不是让整个会话崩掉——模型会自己换关键词重试。
 - **历史裁剪**：按字符预算丢弃最早的消息，并保证第一条业务消息始终是 user（Anthropic 协议强制要求）。
 - **抓取限流保护**：单次最多下载 3MB、正文默认截断 6000 字，避免大页面拖死终端。
+
+## 9. 发布到 GitHub
+
+代码已在一个本地 git 仓库里，含 6 次提交。发布只需两步：
+
+**① 网页建仓库**：访问 <https://github.com/new>
+
+| 项 | 填什么 |
+|---|---|
+| Repository name | `dsh-agent` |
+| 可见性 | **Public**（老师要能打开） |
+| Add a README file | **不要勾** |
+| Add .gitignore | None |
+| License | None |
+
+点 `Create repository`。
+
+**② 双击 `上传到GitHub.cmd`**，按提示按任意键。
+
+脚本会自动：设置远端 → `git push -u origin main` → 如果弹出 GitHub 登录窗口，选 `Sign in with your browser` 在浏览器里授权。
+
+如果建仓库时误勾了 README，脚本会自动 `merge -X ours` 合并（保留本仓库的 README）后重推，不需要你手动处理冲突。
+
+> 为什么不用密码：GitHub 早已禁用密码推送，必须走浏览器授权或 Personal Access Token。
+> 本机已装 Git Credential Manager，双击脚本时弹窗点一下即可，不需要额外配置。
+
+**安全**：`.env` 已在 `.gitignore` 里，密钥不会被提交。上传前可自查：
+
+```bash
+git ls-files | grep -c "^.env$"        # 应为 0
+git grep -nE "sk-[a-zA-Z0-9]{20,}"     # 应无输出
+```
