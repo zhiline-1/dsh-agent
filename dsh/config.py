@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_API_BASE = "http://8.148.145.113:3000"
 DEFAULT_MODEL = "deepseek-v4.1-flash"
+# 老师给的模型清单，主模型不可用时按顺序兜底（中转按分组开渠道，某个模型可能暂时没有）
+DEFAULT_MODEL_FALLBACK = "deepseek-v4-pro,glm-5.3,glm-5.3-flash,kimi-k3.1-pro"
 
 
 def load_dotenv(path: Path | None = None) -> None:
@@ -48,11 +50,16 @@ def _env_float(key: str, default: float) -> float:
         return default
 
 
+def _split_list(raw: str) -> list[str]:
+    return [x.strip() for x in (raw or "").replace(";", ",").split(",") if x.strip()]
+
+
 @dataclass
 class Config:
     api_base: str = DEFAULT_API_BASE
     api_key: str = ""
     model: str = DEFAULT_MODEL
+    model_fallback: list[str] = field(default_factory=list)  # 主模型不可用时按序尝试
     api_style: str = "auto"          # auto | openai | anthropic
     max_tokens: int = 2048
     temperature: float = 0.3
@@ -73,10 +80,11 @@ class Config:
             "duckduckgo": "",  # 免密钥
         }
         return cls(
-            api_base=_env_str("DSH_API_BASE", DEFAULT_API_BASE).rstrip("/"),
-            api_key=_env_str("DSH_API_KEY") or _env_str("ANTHROPIC_AUTH_TOKEN"),
-            model=_env_str("DSH_MODEL") or _env_str("ANTHROPIC_MODEL") or DEFAULT_MODEL,
-            api_style=_env_str("DSH_API_STYLE", "auto").lower(),
+        api_base=_env_str("DSH_API_BASE", DEFAULT_API_BASE).rstrip("/"),
+        api_key=_env_str("DSH_API_KEY") or _env_str("ANTHROPIC_AUTH_TOKEN"),
+        model=_env_str("DSH_MODEL") or _env_str("ANTHROPIC_MODEL") or DEFAULT_MODEL,
+        model_fallback=_split_list(_env_str("DSH_MODEL_FALLBACK", DEFAULT_MODEL_FALLBACK)),
+        api_style=_env_str("DSH_API_STYLE", "auto").lower(),
             max_tokens=_env_int("DSH_MAX_TOKENS", 2048),
             temperature=_env_float("DSH_TEMPERATURE", 0.3),
             backend=_env_str("DSH_SEARCH_BACKEND", "auto").lower(),

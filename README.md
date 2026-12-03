@@ -120,9 +120,10 @@ python run.py --search "deepseek v4" --backend serper --json
 ```bash
 python run.py                            # 交互式聊天（多轮上下文）
 python run.py --once "今天有什么科技新闻"   # 单轮提问后退出
+python run.py --models                   # 探测这个密钥能用哪些模型（中转改配置后先跑它）
 python run.py --search "关键词"            # 只测搜索
 python run.py --fetch https://example.com # 只测抓取
-python run.py --selftest                 # 自检
+python run.py --selftest                 # 自检（密钥 / 模型通道 / 工具 / 网络）
 python run.py --model glm-5.3            # 换模型
 ```
 
@@ -149,6 +150,17 @@ python -m unittest discover -s tests -t . -v
 覆盖：工具调用循环、协议格式转换、HTML 正文提取。
 
 ## 7. 常见问题
+
+**`HTTP 503 No available channel for model ... under group default`** — 中转的 `default` 分组下没挂这个模型
+的渠道。**不是代码或密钥的问题**（能收到这个 JSON 说明鉴权、路径、协议都通了）。先跑：
+
+```bash
+python run.py --models
+```
+
+它会列出 `/v1/models` 的返回并逐个真发一次请求。三种处理：
+① 等老师修好服务端；② 建令牌时把「分组」从 `default` 换成别的（如 `vip`）；
+③ 如果列表里别的模型可用，程序会**自动切换过去**，也可以手动 `DSH_MODEL=可用模型名`。
 
 **`HTTP 401 / 403`** — 令牌不对：在 `http://8.148.145.113:3000` 重新复制，注意别带空格。
 

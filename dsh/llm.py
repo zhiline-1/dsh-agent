@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from . import http
 from .config import Config
@@ -75,12 +75,33 @@ class LLMClient:
         self.cfg = cfg
         self.style = cfg.api_style if cfg.api_style in ("openai", "anthropic") else "auto"
         self._resolved = self.style != "auto"
+        # 模型兜底链：中转按分组开渠道，某个模型可能临时没有渠道
+        self.candidates = [cfg.model] + [m for m in cfg.model_fallback if m and m != cfg.model]
+        self.idx = 0
+        self.notice: Callable[[str], None] | None = None
+
+    @property
+    def model(self) -> str:
+        return self.candidates[self.idx] if self.candidates else self.cfg.model
 
     # ---------------- 对外入口 ----------------
     def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> ChatResult:
         if not self.cfg.api_key:
             raise LLMError("没有配置 DSH_API_KEY，请先复制 .env.example 为 .env 并填写令牌")
 
+        while True:
+            try:
+                return self._chat_with_style(messages, tools)
+            except LLMError as exc:
+                # 只有"这个模型没有渠道"才换模型，鉴权/余额问题换了也没用
+                if _is_model_unavailable(exc) and self.idx + 1 < len(self.candidates):
+                    self.idx += 1
+                    if self.notice:
+                        self.notice(f"模型不可用，自动切换到 {self.model}")
+                    continue
+                raise
+
+    def _chat_with_style(self, messages, tools) -> ChatResult:
         if self._resolved:
             return self._call(self.style, messages, tools)
 
@@ -108,7 +129,7 @@ class LLMClient:
     def _call_openai(self, messages, tools) -> ChatResult:
         url = f"{self.cfg.api_base}/v1/chat/completions"
         payload: dict[str, Any] = {
-            "model": self.cfg.model,
+            "model": self.model,
             "messages": _to_openai_messages(messages),
             "max_tokens": self.cfg.max_tokens,
             "temperature": self.cfg.temperature,
@@ -150,7 +171,7 @@ class LLMClient:
         url = f"{self.cfg.api_base}/v1/messages"
         system_text, converted = _to_anthropic_messages(messages)
         payload: dict[str, Any] = {
-            "model": self.cfg.model,
+            "model": self.model,
             "system": system_text,
             "messages": converted,
             "max_tokens": self.cfg.max_tokens,
@@ -192,6 +213,23 @@ class LLMClient:
 
 
 # ---------------------------------------------------------------- 格式转换
+_MISSING_MODEL_HINTS = (
+    "model_not_found",
+    "no available channel",
+    "no channel",
+    "model not found",
+    "does not exist",
+    "无可用渠道",
+    "模型不存在",
+)
+
+
+def _is_model_unavailable(exc: Exception) -> bool:
+    """区分"这个模型没渠道"和其他错误（鉴权、余额、网络）。"""
+    text = str(exc).lower()
+    return any(hint in text for hint in _MISSING_MODEL_HINTS)
+
+
 def _parse_args(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw

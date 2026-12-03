@@ -15,6 +15,7 @@ import json
 import sys
 
 from . import console as ui
+from . import http
 from .agent import Agent
 from .config import Config
 from .llm import LLMError
@@ -65,6 +66,8 @@ def _event_printer(kind: str, payload) -> None:
         print(ui.dim(f"  {str(payload)[:300]}"))
     elif kind == "error":
         ui.error(str(payload))
+    elif kind == "notice":
+        ui.warn(str(payload))
 
 
 def _print_answer(text: str, usage: dict) -> None:
@@ -90,6 +93,82 @@ def _mode_search(cfg: Config, query: str, backend: str) -> int:
     print()
     print(text)
     return 0 if "搜索失败" not in text else 1
+
+
+def _mode_models(cfg: Config) -> int:
+    """探测：服务器声明了哪些模型 + 逐个真实试一次。中转改配置后用它复查。"""
+    ui.heading("探测可用模型")
+    print(f"  endpoint : {cfg.api_base}")
+    print(f"  key      : {cfg.masked_key()}")
+
+    try:
+        resp = http.request(
+            "GET", f"{cfg.api_base}/v1/models",
+            headers={"Authorization": f"Bearer {cfg.api_key}"}, timeout=20,
+        )
+        data = json.loads(resp.text() or "{}")
+        ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+        print(f"  /v1/models: {len(ids)} 个 -> {ids if ids else '(空，说明该分组没挂任何模型)'}")
+    except Exception as exc:  # noqa: BLE001
+        print(ui.warn(f"  /v1/models 不可用: {exc}"))
+
+    print("\n  逐个试（发一句 ping，看有没有真渠道）:")
+    candidates = [cfg.model] + [m for m in cfg.model_fallback if m != cfg.model]
+    works: list[str] = []
+    for model in candidates:
+        ok, detail = _probe_model(cfg, model)
+        mark = ui.green("[ok]  ") if ok else ui.red("[--]  ")
+        print(f"  {mark}{model:<20} {detail}")
+        if ok:
+            works.append(model)
+
+    print()
+    if works:
+        print(ui.green(f"可用模型: {', '.join(works)}"))
+        if cfg.model not in works:
+            print(ui.warn(f"你的 DSH_MODEL={cfg.model} 不可用，建议在 .env 里改成 {works[0]}"))
+            print(ui.dim("（不改也能跑：程序会自动切到可用模型）"))
+        return 0
+    print(ui.red("所有候选模型都不可用 —— 这通常是中转服务端的问题，不是代码问题。"))
+    print(ui.dim("把上面任意一行的报错原文发给老师，问他：default 分组下渠道是不是没开？"))
+    return 1
+
+
+def _probe_model(cfg: Config, model: str) -> tuple[bool, str]:
+    """发一个最小请求，判断某模型是否有可用渠道。"""
+    openai_body = {"model": model, "messages": [{"role": "user", "content": "ping"}], "max_tokens": 8}
+    try:
+        http.request(
+            "POST", f"{cfg.api_base}/v1/chat/completions",
+            headers={"Authorization": f"Bearer {cfg.api_key}"}, json_body=openai_body, timeout=60,
+        )
+        return True, "可用（OpenAI 协议）"
+    except http.HttpError as exc:
+        if exc.status == 404:  # 转 Anthropic 协议再试一次
+            anth_body = {"model": model, "max_tokens": 8,
+                         "messages": [{"role": "user", "content": [{"type": "text", "text": "ping"}]}]}
+            try:
+                http.request(
+                    "POST", f"{cfg.api_base}/v1/messages",
+                    headers={"x-api-key": cfg.api_key, "Authorization": f"Bearer {cfg.api_key}",
+                             "anthropic-version": "2023-06-01"},
+                    json_body=anth_body, timeout=60,
+                )
+                return True, "可用（Anthropic 协议）"
+            except http.HttpError as exc2:
+                return False, f"{exc2.status} {_err_msg(exc2)}"
+            except http.NetworkError as exc2:
+                return False, f"网络错误 {exc2}"
+        return False, f"{exc.status} {_err_msg(exc)}"
+    except http.NetworkError as exc:
+        return False, f"网络错误 {exc}"
+
+
+def _err_msg(exc: http.HttpError) -> str:
+    try:
+        return json.loads(exc.body)["error"]["message"][:150]
+    except Exception:  # noqa: BLE001
+        return (exc.body or "").strip()[:150]
 
 
 def _mode_fetch(cfg: Config, url: str) -> int:
@@ -123,7 +202,30 @@ def _mode_selftest(cfg: Config) -> int:
         print(f"  搜索后端 : {name:<10} {state}")
     print(f"  搜索后端 : duckduckgo {'（免密钥兜底）'}")
 
-    # 4. 抓取连通性
+    # 4. 模型通道（最容易出问题的一步：中转某个分组可能没挂模型）
+    if cfg.api_key:
+        print("\n  测试模型通道 ...")
+        good, detail = _probe_model(cfg, cfg.model)
+        if good:
+            print(ui.green(f"  [ok] {cfg.model} {detail}"))
+        else:
+            print(ui.red(f"  [!!] {cfg.model} 不可用: {detail}"))
+            ok = False
+            print(ui.dim("       自动找其它可用模型 ..."))
+            for alt in cfg.model_fallback:
+                if alt == cfg.model:
+                    continue
+                alt_ok, alt_detail = _probe_model(cfg, alt)
+                if alt_ok:
+                    print(ui.green(f"  [ok] 换个能用的：{alt}"))
+                    print(ui.warn(f"       建议在 .env 里设 DSH_MODEL={alt}"))
+                    break
+                print(ui.dim(f"       {alt}: {alt_detail[:80]}"))
+            else:
+                print(ui.red("       所有候选模型都不可用 —— 多半是中转服务端的问题"))
+                print(ui.dim("       把报错原文发给老师：default 分组下渠道是否没开？"))
+
+    # 5. 抓取连通性
     print("\n  测试 web_fetch ...")
     try:
         page = fetch_page("https://example.com", max_chars=200)
@@ -234,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--search", metavar="关键词", help="只测搜索")
     parser.add_argument("--fetch", metavar="URL", help="只测抓取")
     parser.add_argument("--selftest", action="store_true", help="自检")
+    parser.add_argument("--models", action="store_true", help="探测该密钥能用哪些模型")
     parser.add_argument("--json", action="store_true", help="配合 --search 输出 JSON")
     args = parser.parse_args(argv)
 
@@ -252,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
         return _mode_fetch(cfg, args.fetch)
     if args.selftest:
         return _mode_selftest(cfg)
+    if args.models:
+        return _mode_models(cfg)
     return _mode_chat(cfg, args.once)
 
 

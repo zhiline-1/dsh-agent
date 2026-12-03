@@ -43,6 +43,7 @@ class Agent:
         self.llm = LLMClient(cfg)
         self.tools = get_tool_specs()
         self.on_event = on_event or (lambda kind, payload: None)
+        self.llm.notice = lambda msg: self.on_event("notice", msg)
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         self.last_usage: dict[str, Any] = {}
 
