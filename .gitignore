@@ -1,0 +1,22 @@
+# 密钥文件绝对不要提交
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# 运行时产物
+.runs/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

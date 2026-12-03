@@ -1,0 +1,271 @@
+"""web_search 工具：多后端搜索 + 自动回落。
+
+支持 4 个后端，结果统一成同一份结构，方便模型阅读、也方便随时换：
+  serper      谷歌搜索（serper.dev，注册送额度）
+  tavily      面向 Agent 的搜索（tavily.com，带直接答案）
+  deepseek    DeepSeek 官方 Search API（/v1/tools/search，带重排分数）
+  duckduckgo  免密钥兜底（抓 html 结果页，可能被限流）
+
+auto 模式下按「已配置 key 的后端」顺序尝试，失败就换下一个，返回时会注明真正生效的后端。
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
+
+from .. import http
+from ..config import Config
+
+SUPPORTED = ("serper", "tavily", "deepseek", "bing", "duckduckgo")
+KEYLESS = {"bing", "duckduckgo"}  # 不需要 API Key 的后端
+
+
+class SearchError(RuntimeError):
+    pass
+
+
+# ------------------------------------------------------------------ 各后端实现
+def _serper(query: str, count: int, key: str) -> list[dict[str, str]]:
+    resp = http.request(
+        "POST",
+        "https://google.serper.dev/search",
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+        json_body={"q": query, "num": count, "hl": "zh-cn"},
+        timeout=30,
+    )
+    data = json.loads(resp.text() or "{}")
+    results: list[dict[str, str]] = []
+    box = data.get("answerBox") or {}
+    if box.get("answer") or box.get("snippet"):
+        results.append(
+            {
+                "title": box.get("title") or "Google 精选摘要",
+                "url": box.get("link") or "",
+                "snippet": (box.get("answer") or box.get("snippet") or "")[:500],
+            }
+        )
+    for item in data.get("organic") or []:
+        results.append(
+            {
+                "title": item.get("title") or "",
+                "url": item.get("link") or "",
+                "snippet": item.get("snippet") or "",
+            }
+        )
+    return results[:count]
+
+
+def _tavily(query: str, count: int, key: str) -> list[dict[str, str]]:
+    resp = http.request(
+        "POST",
+        "https://api.tavily.com/search",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json_body={
+            "query": query,
+            "max_results": count,
+            "search_depth": "basic",
+            "include_answer": True,
+        },
+        timeout=40,
+    )
+    data = json.loads(resp.text() or "{}")
+    results: list[dict[str, str]] = []
+    if data.get("answer"):
+        results.append({"title": "Tavily 直接答案", "url": "", "snippet": str(data["answer"])[:600]})
+    for item in data.get("results") or []:
+        results.append(
+            {
+                "title": item.get("title") or "",
+                "url": item.get("url") or "",
+                "snippet": (item.get("content") or "")[:600],
+            }
+        )
+    return results[:count]
+
+
+def _deepseek(query: str, count: int, key: str) -> list[dict[str, str]]:
+    resp = http.request(
+        "POST",
+        "https://api.deepseek.com/v1/tools/search",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json_body={"query": query, "count": max(1, min(count, 50)), "need_content": False},
+        timeout=30,
+    )
+    data = json.loads(resp.text() or "{}")
+    results: list[dict[str, str]] = []
+    for item in data.get("results") or []:
+        results.append(
+            {
+                "title": item.get("title") or "",
+                "url": item.get("url") or "",
+                "snippet": (item.get("summary") or item.get("snippet") or "")[:600],
+                "date": (item.get("date") or "")[:10],
+            }
+        )
+    return results[:count]
+
+
+_RESULT_A = re.compile(r'<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', re.S)
+_RESULT_SNIP = re.compile(r'class="result__snippet"[^>]*>(.*?)</a>', re.S)
+
+
+def _duckduckgo(query: str, count: int, key: str = "") -> list[dict[str, str]]:
+    """免密钥兜底：抓 DuckDuckGo 的 html 版结果页。"""
+    resp = http.request(
+        "POST",
+        "https://html.duckduckgo.com/html/",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        form={"q": query, "kl": "cn-zh"},
+        timeout=30,
+    )
+    page = resp.text()
+    links = _RESULT_A.findall(page)
+    if not links:  # 结构变了就退化成宽松匹配
+        links = re.findall(r'<a[^>]+class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', page, re.S)
+        if not links:
+            links = [(h, t) for h, t in re.findall(r'href="(https?://[^"]+)"[^>]*>(.*?)</a>', page, re.S)][:count]
+    snippets = _RESULT_SNIP.findall(page)
+
+    results: list[dict[str, str]] = []
+    for i, (href, title) in enumerate(links[:count]):
+        url = href
+        if "uddg=" in href:
+            parsed = urlparse(href if href.startswith("http") else "https:" + href)
+            url = unquote(parse_qs(parsed.query).get("uddg", [""])[0]) or href
+        snippet = html.unescape(re.sub(r"<[^>]+>", "", snippets[i])).strip() if i < len(snippets) else ""
+        results.append(
+            {
+                "title": html.unescape(re.sub(r"<[^>]+>", "", title)).strip(),
+                "url": url,
+                "snippet": snippet,
+            }
+        )
+    return results
+
+
+_BING_BLOCK = re.compile(r'<li class="b_algo".*?</li>', re.S)
+_BING_TITLE = re.compile(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re.S)
+_BING_SNIP = re.compile(r'<p[^>]*>(.*?)</p>', re.S)
+
+
+def _bing(query: str, count: int, key: str = "") -> list[dict[str, str]]:
+    """免密钥兜底之一：抓 Bing 结果页（国内多数网络可直连）。"""
+    url = "https://cn.bing.com/search?" + urlencode({"q": query, "setlang": "zh-CN", "count": max(count, 10)})
+    resp = http.request(
+        "GET",
+        url,
+        headers={"Accept": "text/html", "Accept-Language": "zh-CN,zh;q=0.9"},
+        timeout=25,
+    )
+    page = resp.text()
+    results: list[dict[str, str]] = []
+    for block in _BING_BLOCK.findall(page):
+        title_match = _BING_TITLE.search(block)
+        if not title_match:
+            continue
+        url, title = title_match.group(1), title_match.group(2)
+        snip_match = _BING_SNIP.search(block)
+        snippet = re.sub(r"<[^>]+>", "", snip_match.group(1)) if snip_match else ""
+        results.append(
+            {
+                "title": html.unescape(re.sub(r"<[^>]+>", "", title)).strip(),
+                "url": html.unescape(url),
+                "snippet": html.unescape(re.sub(r"\s+", " ", snippet)).strip(),
+            }
+        )
+        if len(results) >= count:
+            break
+    return results
+
+
+_IMPL: dict[str, Callable[..., list[dict[str, str]]]] = {
+    "serper": _serper,
+    "tavily": _tavily,
+    "deepseek": _deepseek,
+    "bing": _bing,
+    "duckduckgo": _duckduckgo,
+}
+
+
+# ------------------------------------------------------------------ 对模型暴露的入口
+def web_search(query: str, count: int = 5, backend: str = "", _cfg: Config | None = None) -> str:
+    cfg = _cfg or Config.load()
+    query = (query or "").strip()
+    if not query:
+        return "错误：query 不能为空。"
+    try:
+        count = max(1, min(int(count or cfg.search_count), 10))
+    except (TypeError, ValueError):
+        count = cfg.search_count
+
+    chain = cfg.backend_chain(backend or None)
+    errors: list[str] = []
+    for name in chain:
+        if name not in _IMPL:
+            errors.append(f"{name}: 不支持的后端")
+            continue
+        key = cfg.keys.get(name, "")
+        if name not in KEYLESS and not key:
+            errors.append(f"{name}: 未配置 API Key")
+            continue
+        try:
+            results = _IMPL[name](query, count, key)
+        except http.HttpError as exc:
+            errors.append(f"{name}: HTTP {exc.status} {exc.body[:120]}")
+            continue
+        except http.NetworkError as exc:
+            errors.append(f"{name}: 网络错误 {exc}")
+            continue
+        except (ValueError, json.JSONDecodeError) as exc:
+            errors.append(f"{name}: 返回解析失败 {exc}")
+            continue
+
+        results = [r for r in results if r.get("url") or r.get("snippet")]
+        if not results:
+            errors.append(f"{name}: 无结果")
+            continue
+        return _render(query, name, results, errors)
+
+    return "搜索失败，所有后端都不可用：\n" + "\n".join(f"- {e}" for e in errors)
+
+
+def _render(query: str, backend: str, results: list[dict[str, str]], errors: list[str]) -> str:
+    lines = [f'搜索词: "{query}"   生效后端: {backend}   结果: {len(results)} 条']
+    if errors:
+        lines.append("（已跳过: " + "; ".join(errors) + "）")
+    lines.append("")
+    for i, item in enumerate(results, 1):
+        lines.append(f"[{i}] {item.get('title') or '(无标题)'}")
+        if item.get("url"):
+            lines.append(f"    URL: {item['url']}")
+        if item.get("date"):
+            lines.append(f"    时间: {item['date']}")
+        if item.get("snippet"):
+            lines.append("    摘要: " + re.sub(r"\s+", " ", item["snippet"])[:500])
+        lines.append("")
+    lines.append("提示：需要细节时，用 web_fetch 抓取上面某个 URL 的正文。")
+    return "\n".join(lines)
+
+
+def search_json(query: str, count: int = 5, backend: str = "", _cfg: Config | None = None) -> dict[str, Any]:
+    """给命令行调试/脚本用的结构化版本：返回 {backend, results}。"""
+    cfg = _cfg or Config.load()
+    errors: list[str] = []
+    for name in cfg.backend_chain(backend or None):
+        try:
+            results = _IMPL[name](query, count, cfg.keys.get(name, ""))
+            os_ok = [r for r in results if r.get("url") or r.get("snippet")]
+            if os_ok:
+                return {"backend": name, "query": query, "results": os_ok}
+            errors.append(f"{name}: 无结果")
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{name}: {exc}")
+    raise SearchError("; ".join(errors) or "无可用后端")
+
+
+def pretty_json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)

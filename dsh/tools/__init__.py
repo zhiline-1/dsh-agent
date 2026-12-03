@@ -1,0 +1,88 @@
+"""工具注册表：模型能看到的工具清单（JSON Schema）+ 实际执行函数。"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from ..config import Config
+from .web_fetch import web_fetch
+from .web_search import SUPPORTED as SEARCH_BACKENDS
+from .web_search import web_search
+
+
+class ToolError(RuntimeError):
+    pass
+
+
+def _run_web_search(cfg: Config, query: str, count: int = 5, backend: str = "") -> str:
+    return web_search(query=query, count=count, backend=backend, _cfg=cfg)
+
+
+def _run_web_fetch(cfg: Config, url: str, max_chars: int = 0) -> str:
+    return web_fetch(url=url, max_chars=max_chars, _cfg=cfg)
+
+
+# 模型看到的 schema（OpenAI / Anthropic 共用，Anthropic 侧会改名为 input_schema）
+TOOL_SPECS: list[dict[str, Any]] = [
+    {
+        "name": "web_search",
+        "description": (
+            "联网搜索。当问题涉及最新信息、你不确定的事实、或需要查资料/官方文档时使用。"
+            "返回若干条结果（标题、URL、摘要）。需要细节时再用 web_fetch 打开具体链接。"
+            "支持 site:/lang:/after: 等搜索语法（deepseek 后端）。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "搜索关键词，尽量具体；可带 site:github.com 之类限定"},
+                "count": {"type": "integer", "description": "返回条数，1-10，默认 5"},
+                "backend": {
+                    "type": "string",
+                    "enum": list(SEARCH_BACKENDS) + [""],
+                    "description": "指定搜索后端；留空则用默认/自动回落",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "web_fetch",
+        "description": (
+            "抓取一个网页并提取正文纯文本。用于读取搜索结果的详情、官方文档、博客文章等。"
+            "返回标题与正文（超长会截断）。遇到需要登录或纯 JS 渲染的页面可能拿不到内容。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "完整的 http/https 链接"},
+                "max_chars": {"type": "integer", "description": "正文最多返回多少字符，默认 6000"},
+            },
+            "required": ["url"],
+        },
+    },
+]
+
+_HANDLERS: dict[str, Callable[..., str]] = {
+    "web_search": _run_web_search,
+    "web_fetch": _run_web_fetch,
+}
+
+
+def get_tool_specs() -> list[dict[str, Any]]:
+    return TOOL_SPECS
+
+
+def tool_names() -> list[str]:
+    return [spec["name"] for spec in TOOL_SPECS]
+
+
+def execute(name: str, arguments: dict[str, Any], cfg: Config) -> str:
+    handler = _HANDLERS.get(name)
+    if handler is None:
+        return f"错误：没有名为 {name} 的工具，可用工具：{', '.join(tool_names())}"
+    try:
+        return handler(cfg, **(arguments or {}))
+    except TypeError as exc:
+        return f"错误：参数不匹配（{exc}）。请按 schema 传参。"
+    except Exception as exc:  # noqa: BLE001 - 工具异常要回灌给模型，而不是让整个对话崩掉
+        return f"错误：工具执行异常 {type(exc).__name__}: {exc}"

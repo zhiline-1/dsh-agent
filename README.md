@@ -1,0 +1,169 @@
+# dsh — 极简命令行 Agent（web-search + web-fetch）
+
+一个跑在终端里的 AI 助手：你输入问题，它**自己判断**要不要上网、**自己调用**搜索和抓取工具、
+**自己读**网页正文，最后给你带链接的回答。
+
+> 零第三方依赖，只用 Python 标准库（3.10+）。克隆下来直接 `python run.py`，不需要 `pip install`。
+
+```
+you > 帮我查一下 Python 3.13 有什么新特性，挑重点说
+
+  · 调用 web_search  {"query": "Python 3.13 新特性", "count": 5}
+    -> 搜索词: "Python 3.13 新特性"   生效后端: bing   结果: 5 条
+  · 调用 web_fetch   {"url": "https://docs.python.org/3/whatsnew/3.13.html"}
+    -> URL: https://docs.python.org/3/whatsnew/3.13.html   状态码: 200
+
+dsh > 重点有四个：新的交互式解释器（多行编辑、彩色提示符）、实验性的自由线程
+      模式（PEP 703，可关闭 GIL）、实验性 JIT 编译器（PEP 744）、以及……
+      参考：https://docs.python.org/3/whatsnew/3.13.html
+```
+
+---
+
+## 1. 它是怎么工作的
+
+```
+         ┌──────────────┐
+  你 ───▶│  run.py REPL │
+         └──────┬───────┘
+                │ 用户消息
+                ▼
+         ┌──────────────┐   tools=[web_search, web_fetch]
+         │  Agent 循环   │──────────────────────────────┐
+         │  (agent.py)  │                              │
+         └──────┬───────┘                              ▼
+                │ ① 带着工具清单请求模型        ┌───────────────┐
+                ▼                              │  模型（中转）  │
+         ┌──────────────┐   ② 返回 tool_call  │  llm.py       │
+         │ 工具执行器     │◀─────────────────────┤ OpenAI/Claude │
+         │ tools/       │                       └───────┬───────┘
+         └──────┬───────┘   ③ 结果回灌                  │
+                │──────────────────────────────────────▶│
+                │                              ④ 直到给出最终回答
+                ▼
+   serper / tavily / deepseek / bing / duckduckgo  ← 多后端搜索
+   + 自研 HTML 正文提取
+```
+
+一次提问最多允许 8 轮工具调用（`DSH_MAX_STEPS`），防止模型陷入死循环。
+
+## 2. 目录结构
+
+```
+dsh-agent/
+├── run.py                  启动入口（python run.py）
+├── dsh/
+│   ├── __main__.py         命令行参数 + 交互式 REPL + /命令
+│   ├── agent.py            Agent 主循环（模型 ⇄ 工具），含历史裁剪
+│   ├── llm.py              模型调用层：OpenAI 与 Anthropic 双协议，自动探测
+│   ├── http.py             零依赖 HTTP 客户端（gzip/编码/体积限制/代理）
+│   ├── config.py           .env 与配置加载、搜索后端链路决策
+│   ├── console.py          终端着色与输出
+│   └── tools/
+│       ├── __init__.py     工具注册表（JSON Schema）+ 统一执行入口
+│       ├── web_search.py   4+1 个搜索后端 + 自动回落
+│       └── web_fetch.py    网页抓取 + HTML 正文提取
+├── tests/
+│   ├── fake_relay.py       假 API 中转（模拟两种协议，离线可测）
+│   └── test_agent.py       离线单测：工具循环、协议转换、正文提取
+├── docs/演示流程.md         中期检查怎么演示（照着念就行）
+└── .env.example            配置模板
+```
+
+## 3. 三步跑起来
+
+**① 拿密钥**：浏览器打开 `http://8.148.145.113:3000` 登录 → 左侧「API 密钥」→ 新建/复制一个令牌（`sk-...`）。
+
+**② 填配置**：把 `.env.example` 复制成 `.env`，填两个值：
+
+```bash
+cp .env.example .env      # Windows: copy .env.example .env
+```
+
+```ini
+DSH_API_BASE=http://8.148.145.113:3000
+DSH_API_KEY=sk-你的令牌
+DSH_MODEL=deepseek-v4.1-flash
+```
+
+**③ 启动**：
+
+```bash
+python run.py --selftest     # 先自检：密钥、工具、网络是否都通
+python run.py                # 开始聊天
+```
+
+> 没有安装 Python？装 3.10 以上版本，安装时勾选 “Add Python to PATH”。
+
+## 4. 搜索后端（可混用，自动回落）
+
+| 后端 | 需要 Key | 特点 | 申请地址 |
+|---|---|---|---|
+| `serper` | `SERPER_API_KEY` | 谷歌结果，质量最好，注册送 2500 次 | https://serper.dev/dashboard |
+| `tavily` | `TAVILY_API_KEY` | 面向 Agent，自带直接答案 | https://app.tavily.com/home |
+| `deepseek` | `DEEPSEEK_API_KEY` | 官方 Search API，带重排分与时间，支持 `site:` `after:` 语法 | https://api-docs.deepseek.com/zh-cn/guides/search/ |
+| `bing` | 不需要 | 抓 cn.bing.com 结果页，国内可直连 | — |
+| `duckduckgo` | 不需要 | 抓 html 结果页，最后兜底 | — |
+
+默认 `DSH_SEARCH_BACKEND=auto`：**先用配了 Key 的后端，失败自动换下一个，最后用免密钥的兜底**。
+返回结果里会写明「生效后端」和「已跳过的后端」，方便排查。
+
+指定后端（演示对比用）：
+
+```bash
+python run.py --search "大语言模型 工具调用" --backend bing
+python run.py --search "deepseek v4" --backend serper --json
+```
+
+## 5. 命令行用法
+
+```bash
+python run.py                            # 交互式聊天（多轮上下文）
+python run.py --once "今天有什么科技新闻"   # 单轮提问后退出
+python run.py --search "关键词"            # 只测搜索
+python run.py --fetch https://example.com # 只测抓取
+python run.py --selftest                 # 自检
+python run.py --model glm-5.3            # 换模型
+```
+
+聊天中可用命令：
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 帮助 |
+| `/tools` | 列出工具 |
+| `/model <名称>` | 切换模型（deepseek-v4-pro / glm-5.3 / kimi-k3.1-pro …） |
+| `/backend <名称>` | 切换搜索后端 |
+| `/search <关键词>` | 不经过模型，直接跑一次搜索 |
+| `/fetch <url>` | 不经过模型，直接抓一个网页 |
+| `/clear` | 清空上下文 |
+| `/exit` | 退出 |
+
+## 6. 运行测试
+
+```bash
+python -m unittest discover -s tests -t . -v
+```
+
+5 个用例全部离线运行（`tests/fake_relay.py` 起一个假中转，模拟 OpenAI / Anthropic 两种协议），
+覆盖：工具调用循环、协议格式转换、HTML 正文提取。
+
+## 7. 常见问题
+
+**`HTTP 401 / 403`** — 令牌不对：在 `http://8.148.145.113:3000` 重新复制，注意别带空格。
+
+**`HTTP 404`** — 协议风格不匹配。中转可能只开了 claude-code 通道，试：`DSH_API_STYLE=anthropic`。
+
+**证书报错 / `CERTIFICATE_VERIFY_FAILED`** — 学校或公司代理导致的，临时：`DSH_INSECURE_SSL=1 python run.py`。
+
+**搜索全部失败** — 三个 key 都没配，且浏览器访问 bing 也不通。至少配一个 `SERPER_API_KEY`。
+
+**抓不到正文** — 目标站点纯 JS 渲染（如部分知乎/微信公众号）或需要登录，工具会如实提示，不会瞎编。
+
+## 8. 设计上的取舍
+
+- **零依赖**：只用标准库，避免 `pip install` 在学校网络里卡住，也便于老师直接跑起来。
+- **双协议**：中转只保证 claude-code 兼容，所以 OpenAI 风格失败时自动切 Anthropic，并记住结论。
+- **工具结果容错**：工具抛异常时把错误文本回灌给模型，而不是让整个会话崩掉——模型会自己换关键词重试。
+- **历史裁剪**：按字符预算丢弃最早的消息，并保证第一条业务消息始终是 user（Anthropic 协议强制要求）。
+- **抓取限流保护**：单次最多下载 3MB、正文默认截断 6000 字，避免大页面拖死终端。
