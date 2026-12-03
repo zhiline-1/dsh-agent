@@ -24,7 +24,7 @@ echo      [5]  开始聊天   ← 平时用这个
 echo      [6]  跑单元测试
 echo      [7]  自检（跳过证书校验，报 SSL 错误时用）
 echo      [8]  生成诊断报告（发给老师）
-echo      [8]  生成诊断报告（发给老师）
+echo      [9]  切换模型供应商（换 key / 换公司）
 echo      [0]  退出
 echo.
 set "MENU="
@@ -40,7 +40,7 @@ if "%MENU%"=="5" goto chat
 if "%MENU%"=="6" goto tests
 if "%MENU%"=="7" goto selftest_insecure
 if "%MENU%"=="8" goto report
-if "%MENU%"=="8" goto report
+if "%MENU%"=="9" goto provider
 if "%MENU%"=="0" exit /b 0
 echo   没有这个编号，按任意键重选。
 pause >nul
@@ -88,6 +88,17 @@ echo.
 %PY% -m unittest discover -s tests -t . -v
 goto done
 
+:report
+echo.
+set DSH_INSECURE_SSL=1
+%PY% run.py --report
+goto done
+
+:provider
+echo.
+%PY% switch_provider.py
+goto done
+
 :nopython
 echo.
 echo   [错误] 没找到 python 命令。
@@ -96,18 +107,6 @@ echo   下载地址: https://www.python.org/downloads/
 echo.
 pause
 exit /b 1
-
-:report
-echo.
-set DSH_INSECURE_SSL=1
-%PY% run.py --report
-goto done
-
-:report
-echo.
-set DSH_INSECURE_SSL=1
-%PY% run.py --report
-goto done
 
 :done
 echo.

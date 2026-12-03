@@ -52,6 +52,7 @@ dsh > 重点有四个：新的交互式解释器（多行编辑、彩色提示�
 ```
 dsh-agent/
 ├── 启动.cmd                双击就能用（菜单式，不用记命令）
+├── switch_provider.py      切换模型供应商（自动改写 .env 并验证）
 ├── 诊断报告.txt             --report 生成的排查证据（可直接发老师）
 ├── run.py                  启动入口（python run.py）
 ├── dsh/
@@ -69,6 +70,7 @@ dsh-agent/
 │   ├── fake_relay.py       假 API 中转（模拟两种协议，离线可测）
 │   └── test_agent.py       离线单测：工具循环、协议转换、正文提取
 ├── docs/演示流程.md         中期检查怎么演示（照着念就行）
+├── docs/演示卡片.md         一页纸速查版（现场用这张）
 └── .env.example            配置模板
 ```
 
@@ -76,7 +78,12 @@ dsh-agent/
 
 **① 拿密钥**：浏览器打开 `http://8.148.145.113:3000` 登录 → 左侧「API 密钥」→ 新建/复制一个令牌（`sk-...`）。
 
-**② 填配置**：把 `.env.example` 复制成 `.env`，填两个值：
+**② 填配置**：两种方式，任选其一。
+
+*省事版*：双击 `启动.cmd` → 按 `9`（切换模型供应商）→ 选一个供应商 → 粘贴 key。
+它会自动写好 `.env` 并立刻发一次请求验证，成功会显示 `[成功]`。
+
+*手改版*：把 `.env.example` 复制成 `.env`，填两个值：
 
 ```bash
 cp .env.example .env      # Windows: copy .env.example .env
