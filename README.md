@@ -52,6 +52,7 @@ dsh > 重点有四个：新的交互式解释器（多行编辑、彩色提示�
 ```
 dsh-agent/
 ├── 启动.cmd                双击就能用（菜单式，不用记命令）
+├── 诊断报告.txt             --report 生成的排查证据（可直接发老师）
 ├── run.py                  启动入口（python run.py）
 ├── dsh/
 │   ├── __main__.py         命令行参数 + 交互式 REPL + /命令
@@ -176,6 +177,17 @@ python run.py --models
 **证书报错 / `CERTIFICATE_VERIFY_FAILED`** — 学校或公司代理导致的，临时：`DSH_INSECURE_SSL=1 python run.py`。
 
 **搜索全部失败** — 三个 key 都没配，且浏览器访问 bing 也不通。至少配一个 `SERPER_API_KEY`。
+
+**中转一直 503，想换别家先用着？** — 本项目只要求「OpenAI 兼容」或「Anthropic 兼容」接口，
+换供应商只改 `.env` 三行（`DSH_API_BASE` / `DSH_API_KEY` / `DSH_MODEL`）：
+
+| 供应商 | DSH_API_BASE | DSH_MODEL | 说明 |
+|---|---|---|---|
+| DeepSeek 官方 | `https://api.deepseek.com` | `deepseek-chat` | 充 10 元够跑完整个作业 |
+| 硅基流动 | `https://api.siliconflow.cn` | `Qwen/Qwen2.5-7B-Instruct` | 注册送免费额度，国内可直连 |
+| Ollama 本地 | `http://127.0.0.1:11434` | `qwen2.5:7b` | 先 `ollama pull qwen2.5:7b`，完全免费、可离线 |
+
+这三家都是 OpenAI 兼容协议，程序里 `DSH_API_STYLE=auto` 会自己认出来，不用改代码。
 
 **抓不到正文** — 目标站点纯 JS 渲染（如部分知乎/微信公众号）或需要登录，工具会如实提示，不会瞎编。
 

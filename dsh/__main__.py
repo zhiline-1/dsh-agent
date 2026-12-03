@@ -171,6 +171,87 @@ def _err_msg(exc: http.HttpError) -> str:
         return (exc.body or "").strip()[:150]
 
 
+def _mode_report(cfg: Config) -> int:
+    """把排查证据汇总成一个 txt，方便直接发给老师。"""
+    import datetime
+    import os
+
+    ui.heading("生成诊断报告")
+    lines: list[str] = []
+    add = lines.append
+
+    add("dsh Agent 诊断报告")
+    add("生成时间: " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    add("=" * 56)
+    add("")
+
+    add("[1] 基本配置")
+    add(f"  endpoint : {cfg.api_base}")
+    add(f"  model    : {cfg.model}")
+    add(f"  fallback : {', '.join(cfg.model_fallback) or '(无)'}")
+    add(f"  api_key  : {cfg.masked_key()}")
+    add(f"  搜索后端 : {cfg.backend} -> {' -> '.join(cfg.backend_chain())}")
+    add("")
+
+    add("[2] GET /v1/models（服务器声明的模型清单）")
+    try:
+        resp = http.request(
+            "GET", f"{cfg.api_base}/v1/models",
+            headers={"Authorization": f"Bearer {cfg.api_key}"}, timeout=20,
+        )
+        data = json.loads(resp.text() or "{}")
+        ids = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
+        add(f"  HTTP {resp.status}，共 {len(ids)} 个模型")
+        add(f"  {ids if ids else '[]  <- 空数组：当前分组没有可用的模型'}")
+    except Exception as exc:  # noqa: BLE001
+        add(f"  失败: {exc}")
+    add("")
+
+    add("[3] GET /api/pricing（服务器公开的分组与模型价格）")
+    try:
+        resp = http.request("GET", f"{cfg.api_base}/api/pricing", timeout=20)
+        add(f"  HTTP {resp.status}")
+        add("  " + resp.text()[:600])
+    except Exception as exc:  # noqa: BLE001
+        add(f"  失败: {exc}")
+    add("")
+
+    add("[4] 逐个模型真实调用（POST /v1/chat/completions，max_tokens=8）")
+    for model in [cfg.model] + [m for m in cfg.model_fallback if m != cfg.model]:
+        ok, detail = _probe_model(cfg, model)
+        add(f"  {'[OK]  ' if ok else '[FAIL]'} {model:<20} {detail}")
+    add("")
+
+    add("[5] 工具自检（不依赖模型）")
+    try:
+        page = fetch_page("https://example.com", max_chars=120)
+        add(f"  web_fetch  : 状态 {page['status']}，正文 {len(page['content'])} 字")
+    except Exception as exc:  # noqa: BLE001
+        add(f"  web_fetch  : 失败 {exc}")
+    try:
+        res = run_search("DeepSeek", count=2, _cfg=cfg)
+        first = res.splitlines()[0] if res else "(空)"
+        add(f"  web_search : {first}")
+    except Exception as exc:  # noqa: BLE001
+        add(f"  web_search : 失败 {exc}")
+    add("")
+
+    add("=" * 56)
+    add("说明：第 [4] 段出现 503 'No available channel' 表示中转服务端没有给")
+    add("当前分组挂上该模型的渠道，与本地代码、密钥格式无关。")
+    add("第 [2] 段返回空数组可佐证：服务器没向该分组分发任何模型。")
+
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "诊断报告.txt")
+    with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write("\n".join(lines))
+
+    print("\n".join(f"  {ln}" if ln else "" for ln in lines[:12]))
+    print()
+    print(ui.green("已生成: ") + path)
+    print(ui.dim("  把这个文件直接发给老师（.env 里的密钥已打码）。"))
+    return 0
+
+
 def _mode_fetch(cfg: Config, url: str) -> int:
     ui.heading(f"抓取: {url}")
     text = run_fetch(url, max_chars=cfg.fetch_max_chars, _cfg=cfg)
@@ -337,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fetch", metavar="URL", help="只测抓取")
     parser.add_argument("--selftest", action="store_true", help="自检")
     parser.add_argument("--models", action="store_true", help="探测该密钥能用哪些模型")
+    parser.add_argument("--report", action="store_true", help="生成诊断报告 诊断报告.txt")
     parser.add_argument("--json", action="store_true", help="配合 --search 输出 JSON")
     args = parser.parse_args(argv)
 
@@ -357,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
         return _mode_selftest(cfg)
     if args.models:
         return _mode_models(cfg)
+    if args.report:
+        return _mode_report(cfg)
     return _mode_chat(cfg, args.once)
 
 
