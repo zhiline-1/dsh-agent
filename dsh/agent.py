@@ -18,13 +18,16 @@ SYSTEM_PROMPT = """你是 dsh，一个运行在终端里的极简 Agent。你能
 
 工作方式：
 - 涉及最新信息、具体数据、官方文档、你不确定的事实时，先调用 web_search；摘要不够就挑最相关的链接用 web_fetch 读正文。
-- 一次搜索不行就换关键词再搜（可加 site: / after: 限制），不要空手编答案。
+- **搜索摘要只有几十个字，不足以判断。只要结果里有相关链接，就立刻用 web_fetch 打开最相关的 1 个读正文，再作答。**
+- 通常 1 次搜索 + 1 次读取就够。只有第一次搜索的结果**完全不相关**时才换关键词，最多再搜 1 次。只搜不读等于没查。
 - 同一个 URL 抓取失败一次就不要再试同一篇，换来源；连续两次失败就换思路。
 - 工具报错时如实说明，并尝试换一个后端或换一个思路。
 
 回答要求：
 - 用简体中文，直接给结论，别写"好的我来帮你查"这类废话。
 - 用了网页资料就在末尾列「参考」并附上真实 URL，只列你真正读过的。
+- **只写你从工具结果里真正看到的内容。没读到正文就不要描述网页里"有什么"，更不要推测"网上流传的大概是……"。**
+- 确实检索不到，就直说"我搜了 N 个关键词、读了 M 个页面，没有找到"，并说明这是检索不到还是不存在。
 - 不确定就说不确定，绝不编造链接或数据。
 - 默认控制在 400 字以内，用户要求详细时再展开。
 """
@@ -83,6 +86,8 @@ class Agent:
         self._trim()
 
         seen_calls: set[str] = set()
+        searches = 0
+        fetches = 0
         for step in range(1, max(1, self.cfg.max_steps) + 1):
             self.on_event("thinking", {"step": step})
             try:
@@ -115,6 +120,10 @@ class Agent:
 
                 for call in result.tool_calls:
                     self.on_event("tool_call", {"name": call.name, "arguments": call.arguments})
+                    if call.name == "web_search":
+                        searches += 1
+                    elif call.name == "web_fetch":
+                        fetches += 1
                     signature = f"{call.name}:{json.dumps(call.arguments or {}, ensure_ascii=False, sort_keys=True)}"
                     if signature in seen_calls:
                         # 同一调用重复执行只会白烧一步，直接点破，逼模型换策略
@@ -134,6 +143,21 @@ class Agent:
                             "content": _truncate(output),
                         }
                     )
+
+                # 硬性纠偏：只搜不读是最常见的跑偏方式，摘要不足以支撑结论
+                if searches >= 2 and fetches == 0:
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"（系统提示：你已经连续搜索 {searches} 次，但一次网页正文都没读。"
+                                "搜索摘要只有几十个字，据此下结论等于瞎猜。"
+                                "现在请调用 web_fetch 打开上面结果里最相关的 1-2 个链接读正文；"
+                                "如果正文也证明不了，就如实说「没搜到」，不要推测。）"
+                            ),
+                        }
+                    )
+                    searches = 0
                 continue
 
             answer = result.text or "（模型没有返回内容）"
