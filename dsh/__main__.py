@@ -32,6 +32,7 @@ HELP_TEXT = """命令：
   /model <名称>             切换模型（如 deepseek-v4-pro / glm-5.3）
   /backend <名称>           切换搜索后端（serper / tavily / deepseek / duckduckgo / auto）
   /search <关键词>          直接跑一次搜索，看原始结果
+  /img <关键词>             图片搜索，返回图片直链
   /fetch <url>             直接抓一个网页看正文
   /clear                   清空上下文，重新开始
   /exit                    退出（Ctrl+C / Ctrl+D 也行）"""
@@ -90,14 +91,17 @@ def _print_answer(text: str, usage: dict) -> None:
 
 
 # ------------------------------------------------------------------ 三种模式
-def _mode_search(cfg: Config, query: str, backend: str) -> int:
-    ui.heading(f'搜索: "{query}"')
-    chain = cfg.backend_chain(backend or None)
-    ui.info("后端顺序: " + " -> ".join(chain))
-    text = run_search(query, count=cfg.search_count, backend=backend, _cfg=cfg)
+def _mode_search(cfg: Config, query: str, backend: str, kind: str = "web") -> int:
+    label = "图片搜索" if kind == "image" else "搜索"
+    ui.heading(f'{label}: "{query}"')
+    if kind == "image":
+        ui.info("图片后端: serper（若配了 key） -> so（360 图片，免密钥）")
+    else:
+        ui.info("后端顺序: " + " -> ".join(cfg.backend_chain(backend or None)))
+    text = run_search(query, count=cfg.search_count, backend=backend, kind=kind, _cfg=cfg)
     print()
     print(text)
-    return 0 if "搜索失败" not in text else 1
+    return 0 if "失败" not in text else 1
 
 
 def _mode_models(cfg: Config) -> int:
@@ -388,6 +392,14 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
             else:
                 ui.info(f"当前搜索后端 {cfg.backend}（链路 {cfg.backend_chain()}）")
             continue
+        if line.startswith("/img"):
+            query = line[4:].strip()
+            if query:
+                print()
+                print(run_search(query, count=cfg.search_count, kind="image", _cfg=cfg))
+            else:
+                ui.warn("用法：/img 关键词（返回图片直链）")
+            continue
         if line.startswith("/search"):
             query = line[7:].strip()
             if query:
@@ -418,6 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--style", choices=["auto", "openai", "anthropic"], help="接口协议风格")
     parser.add_argument("--once", metavar="问题", help="单轮提问后退出")
     parser.add_argument("--search", metavar="关键词", help="只测搜索")
+    parser.add_argument("--images", metavar="关键词", help="只测图片搜索（返回图片直链）")
     parser.add_argument("--fetch", metavar="URL", help="只测抓取")
     parser.add_argument("--selftest", action="store_true", help="自检")
     parser.add_argument("--models", action="store_true", help="探测该密钥能用哪些模型")
@@ -427,15 +440,17 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = _build_cfg(args)
 
-    if args.search:
+    if args.search or args.images:
+        kind = "image" if args.images else "web"
+        query = args.images or args.search
         if args.json:
             try:
-                print(pretty_json(search_json(args.search, cfg.search_count, args.backend or "", cfg)))
+                print(pretty_json(search_json(query, cfg.search_count, args.backend or "", cfg, kind=kind)))
                 return 0
             except Exception as exc:  # noqa: BLE001
                 ui.error(str(exc))
                 return 1
-        return _mode_search(cfg, args.search, args.backend or "")
+        return _mode_search(cfg, query, args.backend or "", kind=kind)
     if args.fetch:
         return _mode_fetch(cfg, args.fetch)
     if args.selftest:

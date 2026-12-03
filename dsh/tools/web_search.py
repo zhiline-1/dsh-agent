@@ -21,7 +21,7 @@ from .. import http
 from ..config import Config
 
 SUPPORTED = ("serper", "tavily", "deepseek", "bing", "duckduckgo")
-KEYLESS = {"bing", "duckduckgo"}  # 不需要 API Key 的后端
+KEYLESS = {"bing", "duckduckgo", "so"}  # 不需要 API Key 的后端（so = 360 图片）
 
 
 class SearchError(RuntimeError):
@@ -191,8 +191,99 @@ _IMPL: dict[str, Callable[..., list[dict[str, str]]]] = {
 }
 
 
+# ------------------------------------------------------------------ 图片搜索
+# 网页搜索只返回网页；用户要「图片/照片/壁纸/海报素材」时得走图片通道，
+# 拿到的 murl 是图片文件直链，可以直接在浏览器打开。
+def _serper_images(query: str, count: int, key: str) -> list[dict[str, str]]:
+    resp = http.request(
+        "POST",
+        "https://google.serper.dev/images",
+        headers={"X-API-KEY": key, "Content-Type": "application/json"},
+        json_body={"q": query, "num": count, "hl": "zh-cn"},
+        timeout=30,
+    )
+    data = json.loads(resp.text() or "{}")
+    out: list[dict[str, str]] = []
+    for item in data.get("images") or []:
+        url = (item.get("imageUrl") or "").strip()
+        if not url.startswith("http"):
+            continue
+        out.append(
+            {
+                "title": item.get("title") or "(无标题)",
+                "url": url,
+                "snippet": "来源页: " + (item.get("link") or ""),
+            }
+        )
+    return out[:count]
+
+
+def _so_images(query: str, count: int, key: str = "") -> list[dict[str, str]]:
+    """360 图片（image.so.com）的公开 JSON 接口，免密钥、国内直连、结果相关度好。
+
+    注：Bing 的 /images/search 对非浏览器 UA 会返回一批与查询无关的缓存结果，
+    看着有数据其实全是错的，所以这里不用它。
+    """
+    url = "https://image.so.com/j?" + urlencode({"q": query, "src": "srp", "sn": 0, "pn": max(count, 10) * 2})
+    resp = http.request(
+        "GET",
+        url,
+        headers={
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
+            ),
+            "Referer": "https://image.so.com/",
+        },
+        timeout=25,
+    )
+    data = json.loads(resp.text() or "{}")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in data.get("list") or []:
+        img = (item.get("img") or item.get("https") or "").strip()
+        if not img.startswith("http") or img in seen:
+            continue
+        seen.add(img)
+        size = ""
+        if item.get("width") and item.get("height"):
+            size = f"，{item['width']}×{item['height']}"
+        out.append(
+            {
+                "title": (item.get("title") or item.get("litetitle") or "(无标题)").strip(),
+                "url": img,
+                "snippet": f"来源页: {item.get('link') or ''}{size}",
+            }
+        )
+        if len(out) >= count:
+            break
+    return out
+
+
+IMAGE_IMPL: dict[str, Callable[..., list[dict[str, str]]]] = {
+    "serper": _serper_images,
+    "so": _so_images,
+}
+
+
 # ------------------------------------------------------------------ 对模型暴露的入口
-def web_search(query: str, count: int = 5, backend: str = "", _cfg: Config | None = None) -> str:
+def _image_chain(cfg: Config, prefer: str) -> list[str]:
+    if prefer and prefer in IMAGE_IMPL:
+        return [prefer]
+    chain = ["serper"] if cfg.keys.get("serper") else []
+    chain.append("so")
+    return chain
+
+
+def web_search(
+    query: str,
+    count: int = 5,
+    backend: str = "",
+    kind: str = "web",
+    _cfg: Config | None = None,
+) -> str:
     cfg = _cfg or Config.load()
     query = (query or "").strip()
     if not query:
@@ -202,10 +293,14 @@ def web_search(query: str, count: int = 5, backend: str = "", _cfg: Config | Non
     except (TypeError, ValueError):
         count = cfg.search_count
 
-    chain = cfg.backend_chain(backend or None)
+    kind = (kind or "web").lower()
+    is_image = kind in ("image", "images", "img", "图片")
+    impls = IMAGE_IMPL if is_image else _IMPL
+    chain = _image_chain(cfg, backend or "") if is_image else cfg.backend_chain(backend or None)
+
     errors: list[str] = []
     for name in chain:
-        if name not in _IMPL:
+        if name not in impls:
             errors.append(f"{name}: 不支持的后端")
             continue
         key = cfg.keys.get(name, "")
@@ -213,7 +308,7 @@ def web_search(query: str, count: int = 5, backend: str = "", _cfg: Config | Non
             errors.append(f"{name}: 未配置 API Key")
             continue
         try:
-            results = _IMPL[name](query, count, key)
+            results = impls[name](query, count, key)
         except http.HttpError as exc:
             errors.append(f"{name}: HTTP {exc.status} {exc.body[:120]}")
             continue
@@ -228,12 +323,35 @@ def web_search(query: str, count: int = 5, backend: str = "", _cfg: Config | Non
         if not results:
             errors.append(f"{name}: 无结果")
             continue
-        return _render(query, name, results, errors)
+        return _render(query, name, results, errors, kind="image" if is_image else "web")
 
-    return "搜索失败，所有后端都不可用：\n" + "\n".join(f"- {e}" for e in errors)
+    kind_cn = "图片搜索" if is_image else "搜索"
+    return f"{kind_cn}失败，所有后端都不可用：\n" + "\n".join(f"- {e}" for e in errors)
 
 
-def _render(query: str, backend: str, results: list[dict[str, str]], errors: list[str]) -> str:
+def _render(
+    query: str,
+    backend: str,
+    results: list[dict[str, str]],
+    errors: list[str],
+    kind: str = "web",
+) -> str:
+    if kind == "image":
+        lines = [f'图片搜索: "{query}"   生效后端: {backend}   结果: {len(results)} 张']
+        if errors:
+            lines.append("（已跳过: " + "; ".join(errors) + "）")
+        lines.append("")
+        for i, item in enumerate(results, 1):
+            lines.append(f"[{i}] {item.get('title') or '(无标题)'}")
+            if item.get("url"):
+                lines.append(f"    图片直链: {item['url']}")
+            if item.get("snippet"):
+                clean = re.sub(r"\s+", " ", str(item["snippet"])).strip()
+                lines.append(f"    {clean[:300]}")
+            lines.append("")
+        lines.append("提示：图片直链可直接在浏览器打开；需要图片所在页面的文字说明时，用 web_fetch 打开来源页。")
+        return "\n".join(lines)
+
     lines = [f'搜索词: "{query}"   生效后端: {backend}   结果: {len(results)} 条']
     if errors:
         lines.append("（已跳过: " + "; ".join(errors) + "）")
@@ -251,16 +369,25 @@ def _render(query: str, backend: str, results: list[dict[str, str]], errors: lis
     return "\n".join(lines)
 
 
-def search_json(query: str, count: int = 5, backend: str = "", _cfg: Config | None = None) -> dict[str, Any]:
+def search_json(
+    query: str,
+    count: int = 5,
+    backend: str = "",
+    _cfg: Config | None = None,
+    kind: str = "web",
+) -> dict[str, Any]:
     """给命令行调试/脚本用的结构化版本：返回 {backend, results}。"""
     cfg = _cfg or Config.load()
     errors: list[str] = []
-    for name in cfg.backend_chain(backend or None):
+    is_image = (kind or "web").lower() in ("image", "images", "img", "图片")
+    impls = IMAGE_IMPL if is_image else _IMPL
+    chain = _image_chain(cfg, backend or "") if is_image else cfg.backend_chain(backend or None)
+    for name in chain:
         try:
-            results = _IMPL[name](query, count, cfg.keys.get(name, ""))
+            results = impls[name](query, count, cfg.keys.get(name, ""))
             os_ok = [r for r in results if r.get("url") or r.get("snippet")]
             if os_ok:
-                return {"backend": name, "query": query, "results": os_ok}
+                return {"backend": name, "query": query, "kind": "image" if is_image else "web", "results": os_ok}
             errors.append(f"{name}: 无结果")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{name}: {exc}")

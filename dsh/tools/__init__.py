@@ -14,8 +14,8 @@ class ToolError(RuntimeError):
     pass
 
 
-def _run_web_search(cfg: Config, query: str, count: int = 5, backend: str = "") -> str:
-    return web_search(query=query, count=count, backend=backend, _cfg=cfg)
+def _run_web_search(cfg: Config, query: str, count: int = 5, backend: str = "", kind: str = "web") -> str:
+    return web_search(query=query, count=count, backend=backend, kind=kind, _cfg=cfg)
 
 
 def _run_web_fetch(cfg: Config, url: str, max_chars: int = 0) -> str:
@@ -27,8 +27,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "web_search",
         "description": (
-            "联网搜索。当问题涉及最新信息、你不确定的事实、或需要查资料/官方文档时使用。"
-            "返回若干条结果（标题、URL、摘要）。需要细节时再用 web_fetch 打开具体链接。"
+            "联网搜索，两种模式：kind=web 返回网页结果（标题、URL、摘要）；"
+            "kind=image 返回图片直链（用户要图片/照片/壁纸/海报/素材/参考图时用）。"
+            "需要网页细节时再用 web_fetch 打开具体链接。"
             "支持 site:/lang:/after: 等搜索语法（deepseek 后端）。"
         ),
         "parameters": {
@@ -36,6 +37,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
             "properties": {
                 "query": {"type": "string", "description": "搜索关键词，尽量具体；可带 site:github.com 之类限定"},
                 "count": {"type": "integer", "description": "返回条数，1-10，默认 5"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["web", "image"],
+                    "description": "搜索类型。默认 web；用户明确要图片/照片/壁纸/海报素材时用 image",
+                },
                 "backend": {
                     "type": "string",
                     "enum": list(SEARCH_BACKENDS) + [""],

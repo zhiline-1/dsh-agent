@@ -65,7 +65,7 @@ dsh-agent/
 │   ├── console.py          终端渲染层：卡片、Markdown（标题/列表/代码/表格）、宽度对齐
 │   └── tools/
 │       ├── __init__.py     工具注册表（JSON Schema）+ 统一执行入口
-│       ├── web_search.py   4+1 个搜索后端 + 自动回落
+│       ├── web_search.py   5 个网页后端 + 2 个图片后端，自动回落
 │       └── web_fetch.py    网页抓取 + HTML 正文提取
 ├── tests/
 │   ├── fake_relay.py       假 API 中转（模拟两种协议，离线可测）
@@ -131,6 +131,31 @@ python run.py --search "大语言模型 工具调用" --backend bing
 python run.py --search "deepseek v4" --backend serper --json
 ```
 
+### 4.1 图片搜索（同一个工具，换 kind）
+
+网页搜索只返回网页，拿不到图片。用户要图片/照片/壁纸/海报素材时，`web_search` 换个 `kind`
+就走图片通道，返回的是**图片文件直链**（可直接在浏览器打开）：
+
+```bash
+python run.py --images "巴黎世家 秀场 造型"
+```
+
+| 图片后端 | 需要 Key | 说明 |
+|---|---|---|
+| `serper` | `SERPER_API_KEY` | 谷歌图片，质量最好；配了 key 优先用它 |
+| `so` | 不需要 | 360 图片（`image.so.com` 的 JSON 接口），国内直连、免密钥 |
+
+对话里直接问就行，模型会自己判断该用哪种：
+
+```
+you › 给我几张巴黎世家风格的西游记服装参考图
+ 1 ▸ 联网搜索 {"query": "巴黎世家风格 西游记 服装 设计 概念图", "kind": "image"}
+```
+
+> 为什么不用 Bing 图片：`cn.bing.com/images/search` 对非浏览器 UA 会返回一批**与查询
+> 毫不相关**的缓存结果（查"巴黎世家"返回"贯耳瓶""圣诞快乐劳伦斯先生"）。看着有数据、
+> 其实全是错的，比没数据更危险，所以弃用。
+
 ## 5. 命令行用法
 
 ```bash
@@ -138,6 +163,7 @@ python run.py                            # 交互式聊天（多轮上下文）
 python run.py --once "今天有什么科技新闻"   # 单轮提问后退出
 python run.py --models                   # 探测这个密钥能用哪些模型（中转改配置后先跑它）
 python run.py --search "关键词"            # 只测搜索
+python run.py --images "关键词"            # 只测图片搜索（返回图片直链）
 python run.py --fetch https://example.com # 只测抓取
 python run.py --selftest                 # 自检（密钥 / 模型通道 / 工具 / 网络）
 python run.py --model glm-5.3            # 换模型
@@ -152,6 +178,7 @@ python run.py --model glm-5.3            # 换模型
 | `/model <名称>` | 切换模型（deepseek-v4-pro / glm-5.3 / kimi-k3.1-pro …） |
 | `/backend <名称>` | 切换搜索后端 |
 | `/search <关键词>` | 不经过模型，直接跑一次搜索 |
+| `/img <关键词>` | 不经过模型，直接跑一次图片搜索 |
 | `/fetch <url>` | 不经过模型，直接抓一个网页 |
 | `/clear` | 清空上下文 |
 | `/exit` | 退出 |

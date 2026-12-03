@@ -25,6 +25,8 @@ echo      [6]  跑单元测试
 echo      [7]  自检（跳过证书校验，报 SSL 错误时用）
 echo      [8]  生成诊断报告（发给老师）
 echo      [9]  切换模型供应商（换 key / 换公司）
+echo      [10] 测试图片搜索（返回图片直链）
+
 echo      [0]  退出
 echo.
 set "MENU="
@@ -41,6 +43,8 @@ if "%MENU%"=="6" goto tests
 if "%MENU%"=="7" goto selftest_insecure
 if "%MENU%"=="8" goto report
 if "%MENU%"=="9" goto provider
+
+if "%MENU%"=="10" goto images
 if "%MENU%"=="0" exit /b 0
 echo   没有这个编号，按任意键重选。
 pause >nul
@@ -97,6 +101,13 @@ goto done
 :provider
 echo.
 %PY% switch_provider.py
+goto done
+
+:images
+echo.
+set "IQ="
+set /p IQ=  输入图片关键词: 
+%PY% run.py --images "%IQ%"
 goto done
 
 :nopython
