@@ -14,6 +14,7 @@ import argparse
 import json
 import sys
 import time
+import webbrowser
 
 from . import console as ui
 from . import http
@@ -34,6 +35,8 @@ HELP_TEXT = """命令：
   /search <关键词>          直接跑一次搜索，看原始结果
   /img <关键词>             图片搜索，返回图片直链
   /fetch <url>             直接抓一个网页看正文
+  /links                   列出上一条回答里的链接（编号）
+  /open <序号|url>         用默认浏览器打开链接，如 /open 1
   /clear                   清空上下文，重新开始
   /exit                    退出（Ctrl+C / Ctrl+D 也行）"""
 
@@ -63,7 +66,8 @@ def _event_printer(kind: str, payload) -> None:
         text = str(payload)
         lines = [ln for ln in text.splitlines() if ln.strip()]
         first = lines[0] if lines else "(空)"
-        ui.tool_result(f"{first[:110]}" + (f"  … {len(lines)} 行" if len(lines) > 1 else ""))
+        failed = first.startswith(("错误", "抓取失败", "搜索失败", "参数错误"))
+        ui.tool_result(f"{first[:110]}" + (f"  … {len(lines)} 行" if len(lines) > 1 else ""), ok=not failed)
     elif kind == "text":
         # 中间回合的旁白（模型在调工具前说的话）
         print(ui.dim(f"    {str(payload)[:300]}"))
@@ -80,9 +84,11 @@ def _ask(agent: Agent, question: str) -> None:
     answer = agent.ask(question)
     ui.assistant(answer)
     ui.footer(elapsed=time.time() - t0, tools=_STATS["tools"], usage=agent.last_usage)
+    _LAST_LINKS[:] = ui.extract_urls(answer)
 
 
 _STATS = {"tools": 0}
+_LAST_LINKS: list[str] = []   # 上一条回答里出现过的链接，供 /links、/open 使用
 
 
 def _print_answer(text: str, usage: dict) -> None:
@@ -100,7 +106,7 @@ def _mode_search(cfg: Config, query: str, backend: str, kind: str = "web") -> in
         ui.info("后端顺序: " + " -> ".join(cfg.backend_chain(backend or None)))
     text = run_search(query, count=cfg.search_count, backend=backend, kind=kind, _cfg=cfg)
     print()
-    print(text)
+    print(ui.linkify(text))
     return 0 if "失败" not in text else 1
 
 
@@ -261,11 +267,11 @@ def _mode_report(cfg: Config) -> int:
     return 0
 
 
-def _mode_fetch(cfg: Config, url: str) -> int:
-    ui.heading(f"抓取: {url}")
-    text = run_fetch(url, max_chars=cfg.fetch_max_chars, _cfg=cfg)
+def _mode_fetch(cfg: Config, url: str, keyword: str = "") -> int:
+    ui.heading(f"抓取: {url}" + (f"   关键词: {keyword}" if keyword else ""))
+    text = run_fetch(url, max_chars=cfg.fetch_max_chars, keyword=keyword, _cfg=cfg)
     print()
-    print(text)
+    print(ui.linkify(text))
     return 0 if "抓取失败" not in text and "参数错误" not in text else 1
 
 
@@ -396,7 +402,9 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
             query = line[4:].strip()
             if query:
                 print()
-                print(run_search(query, count=cfg.search_count, kind="image", _cfg=cfg))
+                text = run_search(query, count=cfg.search_count, kind="image", _cfg=cfg)
+                print(ui.linkify(text))
+                _LAST_LINKS[:] = ui.extract_urls(text)
             else:
                 ui.warn("用法：/img 关键词（返回图片直链）")
             continue
@@ -404,7 +412,9 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
             query = line[7:].strip()
             if query:
                 print()
-                print(run_search(query, count=cfg.search_count, _cfg=cfg))
+                text = run_search(query, count=cfg.search_count, _cfg=cfg)
+                print(ui.linkify(text))
+                _LAST_LINKS[:] = ui.extract_urls(text)
             else:
                 ui.warn("用法：/search 关键词")
             continue
@@ -412,9 +422,41 @@ def _mode_chat(cfg: Config, once: str | None) -> int:
             url = line[6:].strip()
             if url:
                 print()
-                print(run_fetch(url, max_chars=cfg.fetch_max_chars, _cfg=cfg))
+                print(ui.linkify(run_fetch(url, max_chars=cfg.fetch_max_chars, _cfg=cfg)))
             else:
                 ui.warn("用法：/fetch https://...")
+            continue
+        if line in ("/links", "/urls"):
+            if not _LAST_LINKS:
+                ui.warn("上一条回答里没有链接。先问一个需要联网的问题，或 /search 关键词。")
+            else:
+                print()
+                for i, url in enumerate(_LAST_LINKS, 1):
+                    print(f"  {ui.cyan(str(i) + '.')} {ui.linkify(url)}")
+                ui.info("用 /open 序号 直接在浏览器打开，例如 /open 1")
+            continue
+        if line.startswith("/open"):
+            arg = line[5:].strip()
+            if not arg:
+                ui.warn("用法：/open 1（打开上一条回答里的第 1 个链接），或 /open https://...")
+                continue
+            target = arg
+            if arg.isdigit():
+                index = int(arg) - 1
+                if 0 <= index < len(_LAST_LINKS):
+                    target = _LAST_LINKS[index]
+                else:
+                    ui.warn(f"没有第 {arg} 个链接（上一条回答共 {len(_LAST_LINKS)} 个）。先 /links 看看。")
+                    continue
+            if not target.lower().startswith(("http://", "https://")):
+                ui.warn("只支持 http/https 链接")
+                continue
+            try:
+                opened = webbrowser.open(target)
+            except Exception as exc:  # noqa: BLE001
+                ui.warn(f"打开失败: {exc}")
+                continue
+            ui.info(("已在浏览器打开: " if opened else "已尝试打开: ") + target)
             continue
         if line.startswith("/"):
             ui.warn("未知命令，输入 /help 查看")
@@ -432,6 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--search", metavar="关键词", help="只测搜索")
     parser.add_argument("--images", metavar="关键词", help="只测图片搜索（返回图片直链）")
     parser.add_argument("--fetch", metavar="URL", help="只测抓取")
+    parser.add_argument("--keyword", metavar="词", help="配合 --fetch：在全文里定位关键词片段")
     parser.add_argument("--selftest", action="store_true", help="自检")
     parser.add_argument("--models", action="store_true", help="探测该密钥能用哪些模型")
     parser.add_argument("--report", action="store_true", help="生成诊断报告 诊断报告.txt")
@@ -452,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
         return _mode_search(cfg, query, args.backend or "", kind=kind)
     if args.fetch:
-        return _mode_fetch(cfg, args.fetch)
+        return _mode_fetch(cfg, args.fetch, args.keyword or "")
     if args.selftest:
         return _mode_selftest(cfg)
     if args.models:

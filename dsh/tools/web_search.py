@@ -152,7 +152,55 @@ _BING_TITLE = re.compile(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', re
 _BING_SNIP = re.compile(r'<p[^>]*>(.*?)</p>', re.S)
 
 
+def _bing_rss(query: str, count: int) -> list[dict[str, str]]:
+    """Bing 的 RSS 输出：结构稳定、摘要完整，比解析 HTML 结果页可靠得多。"""
+    url = "https://www.bing.com/search?" + urlencode(
+        {"q": query, "format": "rss", "count": max(count, 10)}
+    )
+    resp = http.request(
+        "GET",
+        url,
+        headers={"Accept": "application/rss+xml,text/xml", "User-Agent": UA},
+        timeout=25,
+    )
+    xml = resp.text()
+    out: list[dict[str, str]] = []
+    for block in re.findall(r"<item>(.*?)</item>", xml, re.S):
+        def grab(tag: str) -> str:
+            found = re.search(rf"<{tag}[^>]*>(.*?)</{tag}>", block, re.S)
+            if not found:
+                return ""
+            value = found.group(1)
+            value = re.sub(r"^<!\[CDATA\[|\]\]>$", "", value.strip())
+            return html.unescape(value).strip()
+
+        link = grab("link")
+        if not link.startswith("http"):
+            continue
+        out.append(
+            {
+                "title": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", grab("title"))) or "(无标题)",
+                "url": link,
+                "snippet": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", grab("description"))).strip(),
+            }
+        )
+        if len(out) >= count:
+            break
+    return out
+
+
 def _bing(query: str, count: int, key: str = "") -> list[dict[str, str]]:
+    """免密钥兜底之一：优先用 RSS（摘要完整），失败再解析结果页 HTML。"""
+    try:
+        results = _bing_rss(query, count)
+        if results:
+            return results
+    except Exception:  # noqa: BLE001 - RSS 不可用就退回 HTML
+        pass
+    return _bing_html(query, count)
+
+
+def _bing_html(query: str, count: int, key: str = "") -> list[dict[str, str]]:
     """免密钥兜底之一：抓 Bing 结果页（国内多数网络可直连）。"""
     url = "https://cn.bing.com/search?" + urlencode({"q": query, "setlang": "zh-CN", "count": max(count, 10)})
     resp = http.request(

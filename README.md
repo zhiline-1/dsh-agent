@@ -213,6 +213,23 @@ python run.py --models
 
 **搜索全部失败** — 三个 key 都没配，且浏览器访问 bing 也不通。至少配一个 `SERPER_API_KEY`。
 
+**搜到了页面，但抓下来只有脚本、没有正文** — 那是纯 JS 渲染的页面（`qwen.ai`、多数 SPA），
+服务端返回的 HTML 里本来就没有内容，任何不做浏览器的抓取工具都读不到。换一个静态来源
+（官方文档、GitHub、`*.github.io` 博客、arXiv）即可。
+
+**页面很长，关键数字在后面，被 6000 字截断吃掉** — 给 `web_fetch` 传 `keyword`，
+它会在**全文**里定位并返回命中片段（含前后文），而不是从头截断：
+
+```bash
+python run.py --fetch "https://qwenlm.github.io/blog/qwen3/" --keyword MMLU
+```
+
+**`huggingface.co` / `raw.githubusercontent.com` 打不开** — 国内网络常见，工具已自动换镜像：
+`huggingface.co → hf-mirror.com`、`raw.githubusercontent.com → ghproxy.net`，正文开头会注明。
+
+**PDF 能读吗** — 能。`web_fetch` 遇到 `.pdf`（含 `arxiv.org/pdf/...`）会解压 FlateDecode 流、
+解析文字算子抽正文，纯标准库实现。扫描件和自定义字体编码的 PDF 抽不出来时会明确说明。
+
 **中转一直 503，想换别家先用着？** — 本项目只要求「OpenAI 兼容」或「Anthropic 兼容」接口，
 换供应商只改 `.env` 三行（`DSH_API_BASE` / `DSH_API_KEY` / `DSH_MODEL`）：
 
@@ -233,6 +250,10 @@ python run.py --models
 - **工具结果容错**：工具抛异常时把错误文本回灌给模型，而不是让整个会话崩掉——模型会自己换关键词重试。
 - **历史裁剪**：按字符预算丢弃最早的消息，并保证第一条业务消息始终是 user（Anthropic 协议强制要求）。
 - **抓取限流保护**：单次最多下载 3MB、正文默认截断 6000 字，避免大页面拖死终端。
+- **长文档与 PDF**：`web_fetch` 支持 `keyword` 在**全文**里定位片段（避免关键数字被截断吃掉），
+  并可用纯标准库解析 PDF 正文；`huggingface.co` / `raw.githubusercontent.com` 自动走镜像。
+- **搜索优先用 RSS**：Bing 的 `format=rss` 输出结构稳定、摘要完整，HTML 解析只作兜底
+  （页面改版时前者不会整段失效）。
 
 ## 9. 发布到 GitHub
 

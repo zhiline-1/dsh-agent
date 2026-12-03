@@ -18,8 +18,8 @@ def _run_web_search(cfg: Config, query: str, count: int = 5, backend: str = "", 
     return web_search(query=query, count=count, backend=backend, kind=kind, _cfg=cfg)
 
 
-def _run_web_fetch(cfg: Config, url: str, max_chars: int = 0) -> str:
-    return web_fetch(url=url, max_chars=max_chars, _cfg=cfg)
+def _run_web_fetch(cfg: Config, url: str, max_chars: int = 0, keyword: str = "") -> str:
+    return web_fetch(url=url, max_chars=max_chars, keyword=keyword, _cfg=cfg)
 
 
 # 模型看到的 schema（OpenAI / Anthropic 共用，Anthropic 侧会改名为 input_schema）
@@ -54,14 +54,19 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {
         "name": "web_fetch",
         "description": (
-            "抓取一个网页并提取正文纯文本。用于读取搜索结果的详情、官方文档、博客文章等。"
-            "返回标题与正文（超长会截断）。遇到需要登录或纯 JS 渲染的页面可能拿不到内容。"
+            "抓取一个网页并提取正文纯文本，也支持 .pdf（自动抽正文）。"
+            "用于读取搜索结果详情、官方文档、博客、技术报告。"
+            "长页面的关键数据往往在后面，给它 keyword 就会在全文里定位相关片段。"
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "完整的 http/https 链接"},
                 "max_chars": {"type": "integer", "description": "正文最多返回多少字符，默认 6000"},
+                "keyword": {
+                    "type": "string",
+                    "description": "想找的词，如 \"MMLU\"、\"价格\"；给了就在全文里定位相关片段，适合长文档/PDF",
+                },
             },
             "required": ["url"],
         },

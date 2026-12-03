@@ -41,6 +41,69 @@ magenta = _c("35")
 blue = _c("34")
 white = _c("97")
 
+
+# ------------------------------------------------------------------ 可点击链接
+# 终端里的网址默认只是一段文字：老式 cmd（conhost）根本不识别，Windows Terminal
+# 和 VS Code 终端要 Ctrl+单击，而且一旦被程序硬折行就认不出完整 URL。
+# 所以这里做两件事：
+#   1) 支持 OSC 8 的终端，输出真正的超链接（Ctrl+单击 或直接单击打开）
+#   2) 不支持的终端保持纯文本，但链接行不再硬折行，改由终端软折行，复制出来是完整 URL
+_URL_RE = re.compile(r"https?://[^\s\u4e00-\u9fff\u3000-\u303f\uff00-\uffef<>\"'）】]+")
+_TRAIL = ".,;:!?)]}>»\"'，。、；：！？）】》"
+
+
+def _detect_hyperlinks() -> bool:
+    flag = (os.environ.get("DSH_HYPERLINK") or "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return True
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if not _USE_COLOR:                      # 重定向到文件/管道时不要塞控制序列
+        return False
+    if os.environ.get("WT_SESSION"):        # Windows Terminal
+        return True
+    program = (os.environ.get("TERM_PROGRAM") or "").lower()
+    if program in ("vscode", "vscode-insiders", "iterm.app", "wezterm", "tabby", "hyper"):
+        return True
+    for key in ("WEZTERM_EXECUTABLE", "KITTY_WINDOW_ID", "ALACRITTY_LOG", "VTE_VERSION"):
+        if os.environ.get(key):
+            return True
+    if sys.platform != "win32" and (os.environ.get("TERM") or "") not in ("", "dumb"):
+        return True
+    return False
+
+
+_HYPERLINK = _detect_hyperlinks()
+
+
+def hyperlink(text: str, url: str) -> str:
+    """把 text 渲染成指向 url 的超链接；终端不支持时原样返回。"""
+    if not _HYPERLINK:
+        return text
+    return f"\033]8;;{url}\033\\{text}\033]8;;\033\\"
+
+
+def linkify(text: str) -> str:
+    """给纯文本里所有 URL 套上 OSC 8 超链接，可见字符一个不改。"""
+    if not _HYPERLINK:
+        return text
+    return _URL_RE.sub(lambda m: hyperlink(m.group(0), m.group(0)), text)
+
+
+def extract_urls(text: str) -> list[str]:
+    """按出现顺序取出文本里的 URL（去重），给 /links、/open 用。"""
+    out: list[str] = []
+    for match in _URL_RE.finditer(text or ""):
+        url = match.group(0).rstrip(_TRAIL)
+        if url not in out:
+            out.append(url)
+    return out
+
+
+def _has_url(text: str) -> bool:
+    return "http://" in text or "https://" in text
+
+
 BANNER = r"""
   ____   ____   _   _
  |  _ \ / ___| | | | |
@@ -135,10 +198,10 @@ def _flatten_links(text: str) -> str:
 def _style_inline(text: str) -> str:
     text = _BOLD_RE.sub(lambda m: bold(m.group(1)), text)
     text = _CODE_RE.sub(lambda m: cyan(m.group(1)), text)
-    # 裸链接染成暗色，但别把已经处理过的再包一层
+    # 裸链接：压暗 + 包成可点击超链接（终端支持时）
     text = re.sub(
         r"(?<!\033\[2m)(https?://[^\s\u4e00-\u9fff]+)",
-        lambda m: dim(m.group(1)),
+        lambda m: hyperlink(dim(m.group(1)), m.group(1)),
         text,
     )
     return text
@@ -270,7 +333,12 @@ def render_markdown(text: str, inner: int) -> list[str]:
             indent = len(bullet.group(1)) // 2
             pad = "  " * indent
             prefix = pad + _bullet_mark(indent) + " "
-            chunks = _wrap(bullet.group(3), inner - dwidth(prefix))
+            body = bullet.group(3)
+            if _has_url(body):
+                # 含链接的行不硬折行，否则 URL 被切断就点不动了；交给终端软折行
+                lines.append(prefix + _style_inline(_flatten_links(body)))
+                continue
+            chunks = _wrap(body, inner - dwidth(prefix))
             for i, piece in enumerate(chunks):
                 seg = _style_inline(_flatten_links(piece))
                 lines.append((prefix if i == 0 else " " * dwidth(prefix)) + seg)
@@ -279,7 +347,11 @@ def render_markdown(text: str, inner: int) -> list[str]:
         num = _NUM_RE.match(line)
         if num:
             prefix = num.group(2) + " "
-            chunks = _wrap(num.group(3), inner - dwidth(prefix))
+            body = num.group(3)
+            if _has_url(body):
+                lines.append(prefix + _style_inline(_flatten_links(body)))
+                continue
+            chunks = _wrap(body, inner - dwidth(prefix))
             for i, piece in enumerate(chunks):
                 seg = _style_inline(_flatten_links(piece))
                 lines.append((prefix if i == 0 else " " * dwidth(prefix)) + seg)
@@ -287,10 +359,16 @@ def render_markdown(text: str, inner: int) -> list[str]:
 
         if line.lstrip().startswith(">"):
             body = line.lstrip()[1:].strip()
+            if _has_url(body):
+                lines.append(dim("┃ ") + dim(_style_inline(body)))
+                continue
             for piece in _wrap(body, inner - 2):
                 lines.append(dim("┃ ") + dim(_style_inline(piece)))
             continue
 
+        if _has_url(line):
+            lines.append(_style_inline(_flatten_links(line)))
+            continue
         for piece in _wrap(line, inner):
             lines.append(_style_inline(_flatten_links(piece)))
 
@@ -361,8 +439,11 @@ def tool_call(name: str, args: str, index: int | None = None, total: int | None 
     print(f"  {seq}{icon} {bold(label)} {dim(preview)}")
 
 
-def tool_result(summary: str) -> None:
-    print(f"    {green(ICON['ok'])} {dim(summary)}")
+def tool_result(summary: str, ok: bool = True) -> None:
+    if ok:
+        print(f"    {green(ICON['ok'])} {dim(summary)}")
+    else:
+        print(f"    {red('✗')} {yellow(summary)}")
 
 
 def info(msg: str) -> None:
